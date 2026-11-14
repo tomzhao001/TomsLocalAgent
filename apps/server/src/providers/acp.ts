@@ -5,6 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import type { GatewayEvent, PlanDocument } from "@gateway/shared";
 import type { AgentRuntime, RunContext, RunTerminal } from "../runs.js";
+import { composePrompt } from "./access.js";
 import { toolDetail } from "./map.js";
 import { mergeTodos, planFromCreate, questionText, todosFromUpdate } from "./plan-doc.js";
 
@@ -434,6 +435,7 @@ async function runTurn(
       });
       text = recallPrompt(history, input.prompt);
     }
+    text = composePrompt("", input.workspaceRules, text);
 
     const modes = availableModes(session.modes);
     if (!modes) {

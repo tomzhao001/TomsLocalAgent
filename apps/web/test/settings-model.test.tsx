@@ -45,21 +45,36 @@ describe("设置页默认模型", () => {
     });
     fireEvent.click(await screen.findByRole("option", { name: "256k" }));
     fireEvent.click(screen.getByRole("button", { name: "确定" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "聊天默认模型规则" }), { target: { value: "用中文回答" } });
     fireEvent.click(screen.getByRole("checkbox", { name: "本机 ~/.cursor/ 里的用户级 skills 和配置" }));
-    fireEvent.click(screen.getByRole("button", { name: "保存模型" }));
+    expect(screen.getByRole("button", { name: "工作流审核默认模型" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "拆卡默认模型" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "审核与拆卡默认模型" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
     await waitFor(() => {
       const call = fetchMock.mock.calls.find(([url, init]) => url === "/api/workspaces/ws" && init?.method === "PATCH");
       expect(JSON.parse(String(call?.[1]?.body))).toMatchObject({
         chatModel: "grok-4.7[context=256k,reasoning_effort=low,fast=false]",
+        chatRules: "用中文回答",
+        splitModel: "",
+        splitRules: "",
+        planModel: "",
+        planRules: "",
         developModel: "",
+        developRules: "",
         reviewModel: "",
+        reviewRules: "",
+        qaModel: "",
+        qaRules: "",
+        devopsModel: "",
+        devopsRules: "",
         cursorSettingSources: ["user"],
       });
     });
 
     await waitFor(() => expect(screen.getByRole("button", { name: "聊天默认模型" }).textContent).toContain("256k"));
     fireEvent.click(screen.getByRole("button", { name: "清空聊天默认模型" }));
-    fireEvent.click(screen.getByRole("button", { name: "保存模型" }));
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
     await waitFor(() => {
       const call = [...fetchMock.mock.calls].reverse().find(([url, init]) => url === "/api/workspaces/ws" && init?.method === "PATCH");
       expect(JSON.parse(String(call?.[1]?.body)).chatModel).toBe("");

@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
 import {
   canonicalStoredModel,
   defaultModelParams,
@@ -16,17 +17,28 @@ import {
   type ModelParam,
 } from "./model-choice";
 
+const roleSettings = [
+  { modelKey: "chatModel", rulesKey: "chatRules", label: "聊天默认模型" },
+  { modelKey: "splitModel", rulesKey: "splitRules", label: "拆卡默认模型" },
+  { modelKey: "planModel", rulesKey: "planRules", label: "Plan 默认模型" },
+  { modelKey: "developModel", rulesKey: "developRules", label: "工作流开发默认模型" },
+  { modelKey: "reviewModel", rulesKey: "reviewRules", label: "工作流审核默认模型", hint: "留空时沿用环境变量里的 REVIEW_MODEL。" },
+  { modelKey: "qaModel", rulesKey: "qaRules", label: "QA 默认模型" },
+  { modelKey: "devopsModel", rulesKey: "devopsRules", label: "DevOps 默认模型" },
+] as const;
+
+type RoleSetting = (typeof roleSettings)[number];
+type ModelKey = RoleSetting["modelKey"];
+type RulesKey = RoleSetting["rulesKey"];
+
 type Workspace = {
   id: string;
   name: string;
   path: string;
   repos: string[];
   archived: boolean;
-  chatModel?: string;
-  developModel?: string;
-  reviewModel?: string;
   cursorSettingSources?: CursorLayer[];
-};
+} & Partial<Record<ModelKey | RulesKey, string>>;
 
 const cursorLayers = [
   { id: "project", label: "这个仓库的 .cursor/（含 mcp.json）" },
@@ -259,24 +271,17 @@ export function SettingsPage({ onChanged }: { onChanged?: () => void }) {
               </CardTitle>
               <CardDescription className="break-all">{item.path}</CardDescription>
             </CardHeader>
-            <CardContent className="flex flex-col gap-3">
-              <p className="text-muted-foreground">仓库：{item.repos.length === 0 ? "无" : item.repos.join("，")}</p>
-              <ModelFields item={item} models={models} modelsLoading={modelsLoading} onError={setError} onSaved={() => void reload()} />
-            </CardContent>
-            <CardFooter className="gap-2">
-              <Button type="button" size="sm" variant="outline" onClick={() => void rename(item)}>
-                改名
-              </Button>
-              <Button type="button" size="sm" variant="outline" onClick={() => void scan(item)}>
-                重新扫描
-              </Button>
-              <Button type="button" size="sm" variant="outline" onClick={() => void archive(item)}>
-                归档
-              </Button>
-              <Button type="button" size="sm" variant="destructive" onClick={() => void remove(item)}>
-                删除
-              </Button>
-            </CardFooter>
+            <WorkspaceSettings
+              item={item}
+              models={models}
+              modelsLoading={modelsLoading}
+              onError={setError}
+              onSaved={() => void reload()}
+              onRename={() => void rename(item)}
+              onScan={() => void scan(item)}
+              onArchive={() => void archive(item)}
+              onRemove={() => void remove(item)}
+            />
           </Card>
         ))}
       </div>
@@ -284,31 +289,61 @@ export function SettingsPage({ onChanged }: { onChanged?: () => void }) {
   );
 }
 
-function ModelFields({
+function modelState(item: Workspace, models: ModelInfo[]): Record<ModelKey, string> {
+  return {
+    chatModel: canonicalStoredModel(models, item.chatModel ?? ""),
+    splitModel: canonicalStoredModel(models, item.splitModel ?? ""),
+    planModel: canonicalStoredModel(models, item.planModel ?? ""),
+    developModel: canonicalStoredModel(models, item.developModel ?? ""),
+    reviewModel: canonicalStoredModel(models, item.reviewModel ?? ""),
+    qaModel: canonicalStoredModel(models, item.qaModel ?? ""),
+    devopsModel: canonicalStoredModel(models, item.devopsModel ?? ""),
+  };
+}
+
+function rulesState(item: Workspace): Record<RulesKey, string> {
+  return {
+    chatRules: item.chatRules ?? "",
+    splitRules: item.splitRules ?? "",
+    planRules: item.planRules ?? "",
+    developRules: item.developRules ?? "",
+    reviewRules: item.reviewRules ?? "",
+    qaRules: item.qaRules ?? "",
+    devopsRules: item.devopsRules ?? "",
+  };
+}
+
+function WorkspaceSettings({
   item,
   models,
   modelsLoading,
   onError,
   onSaved,
+  onRename,
+  onScan,
+  onArchive,
+  onRemove,
 }: {
   item: Workspace;
   models: ModelInfo[];
   modelsLoading: boolean;
   onError: (message: string) => void;
   onSaved: () => void;
+  onRename: () => void;
+  onScan: () => void;
+  onArchive: () => void;
+  onRemove: () => void;
 }) {
-  const [chatModel, setChatModel] = useState(item.chatModel ?? "");
-  const [developModel, setDevelopModel] = useState(item.developModel ?? "");
-  const [reviewModel, setReviewModel] = useState(item.reviewModel ?? "");
+  const [roleModels, setRoleModels] = useState<Record<ModelKey, string>>(() => modelState(item, models));
+  const [roleRules, setRoleRules] = useState<Record<RulesKey, string>>(() => rulesState(item));
   const [sources, setSources] = useState<CursorLayer[]>(item.cursorSettingSources ?? []);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
-    setChatModel(canonicalStoredModel(models, item.chatModel ?? ""));
-    setDevelopModel(canonicalStoredModel(models, item.developModel ?? ""));
-    setReviewModel(canonicalStoredModel(models, item.reviewModel ?? ""));
+    setRoleModels(modelState(item, models));
+    setRoleRules(rulesState(item));
     setSources(item.cursorSettingSources ?? []);
-  }, [item.chatModel, item.developModel, item.reviewModel, item.cursorSettingSources, models]);
+  }, [item, models]);
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -318,49 +353,79 @@ function ModelFields({
       method: "PATCH",
       credentials: "include",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ chatModel, developModel, reviewModel, cursorSettingSources: sources }),
+      body: JSON.stringify({ ...roleModels, ...roleRules, cursorSettingSources: sources }),
     });
     setSaving(false);
     if (!res.ok) {
       const body = (await res.json().catch(() => ({}))) as { message?: string };
-      onError(body.message ?? "模型保存失败");
+      onError(body.message ?? "保存失败");
       return;
     }
     onSaved();
   }
 
   return (
-    <form className="grid gap-3 sm:grid-cols-3" onSubmit={(event) => void save(event)}>
-      <ModelField label="聊天默认模型" value={chatModel} models={models} loading={modelsLoading} onChange={setChatModel} />
-      <ModelField label="工作流开发默认模型" value={developModel} models={models} loading={modelsLoading} onChange={setDevelopModel} />
-      <div className="grid gap-2 sm:col-span-2">
-        <div className="grid gap-2 sm:grid-cols-[1fr_auto] sm:items-end">
-          <ModelField label="审核与拆卡默认模型" value={reviewModel} models={models} loading={modelsLoading} onChange={setReviewModel} />
-          <Button type="submit" size="sm" variant="outline" disabled={saving}>
-            {saving ? <Loader2 className="animate-spin" data-icon="inline-start" /> : null}
-            保存模型
-          </Button>
-        </div>
-        <p className="text-sm text-muted-foreground">拆卡使用这个模型。留空时，审核和拆卡都沿用环境变量里的 REVIEW_MODEL。</p>
-      </div>
-      <fieldset className="grid gap-2 sm:col-span-3">
-        <legend className="text-sm font-medium">Cursor 配置层</legend>
-        {cursorLayers.map((layer) => (
-          <label key={layer.id} className="flex items-start gap-2 text-sm">
-            <input
-              type="checkbox"
-              className="mt-0.5"
-              checked={sources.includes(layer.id)}
-              onChange={(event) => {
-                setSources((current) =>
-                  event.target.checked ? [...current, layer.id] : current.filter((item) => item !== layer.id),
-                );
-              }}
+    <form className="contents" onSubmit={(event) => void save(event)}>
+      <CardContent className="flex flex-col gap-4">
+        <p className="text-muted-foreground">仓库：{item.repos.length === 0 ? "无" : item.repos.join("，")}</p>
+        {roleSettings.map((role) => (
+          <fieldset key={role.modelKey} className="grid gap-2">
+            <ModelField
+              label={role.label}
+              value={roleModels[role.modelKey]}
+              models={models}
+              loading={modelsLoading}
+              onChange={(value) => setRoleModels((current) => ({ ...current, [role.modelKey]: value }))}
             />
-            <span>{layer.label}</span>
-          </label>
+            <div className="grid gap-2">
+              <Label htmlFor={`${item.id}-${role.rulesKey}`}>规则</Label>
+              <Textarea
+                id={`${item.id}-${role.rulesKey}`}
+                aria-label={`${role.label}规则`}
+                value={roleRules[role.rulesKey]}
+                onChange={(event) => setRoleRules((current) => ({ ...current, [role.rulesKey]: event.target.value }))}
+              />
+            </div>
+            {"hint" in role ? <p className="text-sm text-muted-foreground">{role.hint}</p> : null}
+          </fieldset>
         ))}
-      </fieldset>
+        <fieldset className="grid gap-2">
+          <legend className="text-sm font-medium">Cursor 配置层</legend>
+          {cursorLayers.map((layer) => (
+            <label key={layer.id} className="flex items-start gap-2 text-sm">
+              <input
+                type="checkbox"
+                className="mt-0.5"
+                checked={sources.includes(layer.id)}
+                onChange={(event) => {
+                  setSources((current) =>
+                    event.target.checked ? [...current, layer.id] : current.filter((item) => item !== layer.id),
+                  );
+                }}
+              />
+              <span>{layer.label}</span>
+            </label>
+          ))}
+        </fieldset>
+      </CardContent>
+      <CardFooter className="gap-2">
+        <Button type="submit" size="sm" variant="outline" disabled={saving}>
+          {saving ? <Loader2 className="animate-spin" data-icon="inline-start" /> : null}
+          保存
+        </Button>
+        <Button type="button" size="sm" variant="outline" onClick={onRename}>
+          改名
+        </Button>
+        <Button type="button" size="sm" variant="outline" onClick={onScan}>
+          重新扫描
+        </Button>
+        <Button type="button" size="sm" variant="outline" onClick={onArchive}>
+          归档
+        </Button>
+        <Button type="button" size="sm" variant="destructive" onClick={onRemove}>
+          删除
+        </Button>
+      </CardFooter>
     </form>
   );
 }

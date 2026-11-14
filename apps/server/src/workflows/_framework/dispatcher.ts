@@ -103,18 +103,49 @@ export type DispatcherOptions = {
 
 export function stepModel(
   step: StepId | "qa",
-  workspace: { develop_model?: string | null; review_model?: string | null },
+  workspace: {
+    plan_model?: string | null;
+    develop_model?: string | null;
+    review_model?: string | null;
+    qa_model?: string | null;
+    devops_model?: string | null;
+  },
   fallback: { model: string; reviewModel?: string },
 ): string {
+  if (step === "plan" && workspace.plan_model) return workspace.plan_model;
   if (step === "develop" && workspace.develop_model) return workspace.develop_model;
   if (step === "review") return workspace.review_model || fallback.reviewModel || fallback.model;
-  if (step === "plan" && isAliasModel(fallback.model) && workspace.develop_model) return workspace.develop_model;
+  if (step === "qa" && workspace.qa_model) return workspace.qa_model;
+  if (step === "devops" && workspace.devops_model) return workspace.devops_model;
   return fallback.model;
 }
 
-function isAliasModel(model: string): boolean {
-  const id = model.trim().toLowerCase();
-  return id === "auto" || id === "default";
+const stepRuleColumn = {
+  plan: "plan_rules",
+  develop: "develop_rules",
+  review: "review_rules",
+  devops: "devops_rules",
+  qa: "qa_rules",
+} as const;
+
+type WorkspaceStepSettings = {
+  path: string;
+  repos_json: string;
+  cursor_setting_sources: string | null;
+  plan_model: string | null;
+  plan_rules: string | null;
+  develop_model: string | null;
+  develop_rules: string | null;
+  review_model: string | null;
+  review_rules: string | null;
+  qa_model: string | null;
+  qa_rules: string | null;
+  devops_model: string | null;
+  devops_rules: string | null;
+};
+
+function stepWorkspaceRules(step: StepId | "qa", workspace: WorkspaceStepSettings): string {
+  return workspace[stepRuleColumn[step]]?.trim() ?? "";
 }
 
 export class Dispatcher {
@@ -249,16 +280,13 @@ export class Dispatcher {
     const runtime = this.options.runtime();
     if (!runtime) return;
     const workspace = this.db
-      .prepare("SELECT path, repos_json, develop_model, review_model, cursor_setting_sources FROM workspaces WHERE id = ?")
-      .get(row.workspace_id) as
-      | {
-          path: string;
-          repos_json: string;
-          develop_model: string | null;
-          review_model: string | null;
-          cursor_setting_sources: string | null;
-        }
-      | undefined;
+      .prepare(
+        `SELECT path, repos_json, cursor_setting_sources,
+                plan_model, plan_rules, develop_model, develop_rules, review_model, review_rules,
+                qa_model, qa_rules, devops_model, devops_rules
+         FROM workspaces WHERE id = ?`,
+      )
+      .get(row.workspace_id) as WorkspaceStepSettings | undefined;
     if (!workspace) return;
     const card = JSON.parse(row.card_json) as RequirementCard;
     const feature = row.feature_id
@@ -315,6 +343,7 @@ export class Dispatcher {
                 diff,
               });
         const selection = await resolveRuntimeModel(runtime, this.modelFor(action.nodeId, workspace));
+        const rules = stepWorkspaceRules(action.nodeId, workspace);
         const terminal = await runtime.startRun(
           {
             sessionId: `req:${row.id}`,
@@ -325,6 +354,7 @@ export class Dispatcher {
             ...(selection.params ? { modelParams: selection.params } : {}),
             cwd: workspace.path,
             ...settingSourcesOf(workspace.cursor_setting_sources),
+            ...(rules ? { workspaceRules: rules } : {}),
             access: stepAccess[action.nodeId],
             agentId: keepAgent ? row.agent_id : null,
             onAgent: (agentId) => {
@@ -450,10 +480,7 @@ export class Dispatcher {
     return row.state_json ? normalizeLoopState(JSON.parse(row.state_json)) : initialLoopState(1);
   }
 
-  private modelFor(
-    step: StepId | "qa",
-    workspace: { develop_model: string | null; review_model: string | null },
-  ): string {
+  private modelFor(step: StepId | "qa", workspace: WorkspaceStepSettings): string {
     return stepModel(step, workspace, { model: this.options.model, reviewModel: this.options.reviewModel });
   }
 

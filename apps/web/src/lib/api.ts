@@ -5,8 +5,19 @@ export type Workspace = {
   repos: string[];
   archived: boolean;
   chatModel?: string;
+  chatRules?: string;
+  splitModel?: string;
+  splitRules?: string;
+  planModel?: string;
+  planRules?: string;
   developModel?: string;
+  developRules?: string;
   reviewModel?: string;
+  reviewRules?: string;
+  qaModel?: string;
+  qaRules?: string;
+  devopsModel?: string;
+  devopsRules?: string;
   cursorSettingSources?: Array<"project" | "user" | "plugins">;
 };
 

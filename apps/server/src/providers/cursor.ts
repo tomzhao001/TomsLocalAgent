@@ -53,7 +53,11 @@ export function createCursorRuntime(sdk: CursorSdk): AgentRuntime {
         };
         const agent = input.agentId ? await sdk.resume(input.agentId, options) : await sdk.create(options);
         if (agent.agentId !== input.agentId) input.onAgent?.(agent.agentId);
-        const run = await agent.send(profile === "chat" ? promptWithRules(access, input.prompt) : withRules(profile, input.prompt), {
+        const prompt =
+          profile === "chat"
+            ? promptWithRules(access, input.prompt, input.workspaceRules)
+            : withRules(profile, input.prompt, input.workspaceRules);
+        const run = await agent.send(prompt, {
           model: modelSelection(input.model, input.modelParams),
           mode: access.mode,
           customTools: input.customTools,

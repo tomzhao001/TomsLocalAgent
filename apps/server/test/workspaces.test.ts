@@ -168,6 +168,49 @@ describe("workspace", () => {
     expect(second.json().message).toMatch(/重叠/);
   });
 
+  it("保存每个角色的模型和 rules，只改名称时这些字段还在", async () => {
+    const root = await start();
+    const path = join(root, "app");
+    await mkdir(path);
+    const created = await authed("POST", "/api/workspaces", { name: "主站", path });
+    const id = created.json().id as string;
+    const saved = await authed("PATCH", `/api/workspaces/${id}`, {
+      chatModel: "chat-m",
+      chatRules: " 聊天约定 ",
+      splitModel: "split-m",
+      splitRules: "拆卡约定",
+      planModel: "plan-m",
+      planRules: "计划约定",
+      developModel: "dev-m",
+      developRules: "开发约定",
+      reviewModel: "review-m",
+      reviewRules: "审核约定",
+      qaModel: "qa-m",
+      qaRules: "测试约定",
+      devopsModel: "ops-m",
+      devopsRules: "发布约定",
+    });
+    expect(saved.statusCode).toBe(200);
+    expect(saved.json()).toMatchObject({
+      chatModel: "chat-m",
+      chatRules: "聊天约定",
+      splitModel: "split-m",
+      splitRules: "拆卡约定",
+      planModel: "plan-m",
+      planRules: "计划约定",
+      developModel: "dev-m",
+      developRules: "开发约定",
+      reviewModel: "review-m",
+      reviewRules: "审核约定",
+      qaModel: "qa-m",
+      qaRules: "测试约定",
+      devopsModel: "ops-m",
+      devopsRules: "发布约定",
+    });
+    const renamed = await authed("PATCH", `/api/workspaces/${id}`, { name: "主站改名" });
+    expect(renamed.json()).toMatchObject({ name: "主站改名", chatRules: "聊天约定", splitModel: "split-m", reviewRules: "审核约定" });
+  });
+
   it("保存 Cursor 配置层，并拒绝未知层", async () => {
     const root = await start();
     const path = join(root, "app");

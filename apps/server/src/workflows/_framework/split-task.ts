@@ -9,7 +9,6 @@ import { readonlyViolation, watchReadonly } from "../../providers/guard.js";
 import { resolveRuntimeModel } from "../../providers/map.js";
 import { latestPlanMarkdown } from "../../providers/plan-doc.js";
 import type { AgentRuntime, GatewayTool } from "../../runs.js";
-import { stepModel } from "./dispatcher.js";
 import { acceptRequirements } from "./split.js";
 
 export type SplitDraft = { sharedContext: string; cards: RequirementCard[] };
@@ -32,6 +31,11 @@ export function splitLogFile(logDir: string, splitId: string): string {
   return `${logDir}/splits/${splitId}.ndjson`;
 }
 
+export function splitRunModel(stored: string | null | undefined, fallback: string): string {
+  const value = stored?.trim() ?? "";
+  return value || fallback;
+}
+
 const splitTemplate = `你的任务是把下面的需求拆成若干张可以独立开发、按顺序交付的需求卡。
 每张卡要自带完整信息，因为执行阶段的开发 agent 看不到这里的对话：
 - title：简短标题
@@ -50,7 +54,7 @@ export class SplitRunner {
 
   constructor(
     private readonly db: DatabaseSync,
-    private readonly options: { logDir: string; runtime: () => AgentRuntime | null; model: string; reviewModel?: string },
+    private readonly options: { logDir: string; runtime: () => AgentRuntime | null; model: string },
   ) {}
 
   start(input: { workspaceId: string; prompt: string; chatSessionId?: string; model?: string }):
@@ -67,9 +71,7 @@ export class SplitRunner {
       if (!chat || chat.workspace_id !== input.workspaceId) return { ok: false, code: 400, message: "聊天不属于这个 workspace" };
     }
     const id = randomUUID();
-    const model =
-      input.model ||
-      stepModel("review", workspace, { model: this.options.model, reviewModel: this.options.reviewModel });
+    const model = input.model || splitRunModel(workspace.split_model, this.options.model);
     const now = Date.now();
     try {
       this.db
@@ -94,7 +96,7 @@ export class SplitRunner {
     if (row.status !== "failed") return { ok: false, code: 409, message: "只有失败的拆卡可以重试" };
     const workspace = this.workspace(row.workspace_id);
     if (!workspace) return { ok: false, code: 404, message: "workspace 不存在" };
-    const model = stepModel("review", workspace, { model: this.options.model, reviewModel: this.options.reviewModel });
+    const model = splitRunModel(workspace.split_model, this.options.model);
     let updated = 0;
     try {
       updated = Number(
@@ -166,14 +168,20 @@ export class SplitRunner {
   }
 
   private workspace(id: string) {
-    return this.db.prepare("SELECT path, repos_json, review_model, cursor_setting_sources FROM workspaces WHERE id = ?").get(id) as
-      | { path: string; repos_json: string; review_model: string | null; cursor_setting_sources: string | null }
+    return this.db.prepare("SELECT path, repos_json, split_model, split_rules, cursor_setting_sources FROM workspaces WHERE id = ?").get(id) as
+      | {
+          path: string;
+          repos_json: string;
+          split_model: string | null;
+          split_rules: string | null;
+          cursor_setting_sources: string | null;
+        }
       | undefined;
   }
 
   private launch(
     runtime: AgentRuntime,
-    workspace: { path: string; repos_json: string; cursor_setting_sources: string | null },
+    workspace: { path: string; repos_json: string; split_rules: string | null; cursor_setting_sources: string | null },
     task: { id: string; workspaceId: string; prompt: string; chatSessionId: string | null; model: string },
   ): void {
     const file = splitLogFile(this.options.logDir, task.id);
@@ -189,6 +197,7 @@ export class SplitRunner {
     ]
       .filter(Boolean)
       .join("\n\n");
+    const rules = workspace.split_rules?.trim() ?? "";
     const done = (async () => {
       const changed = await watchReadonly(JSON.parse(workspace.repos_json) as string[]);
       let failure: string | null = null;
@@ -204,6 +213,7 @@ export class SplitRunner {
             ...(selection.params ? { modelParams: selection.params } : {}),
             cwd: workspace.path,
             ...settingSourcesOf(workspace.cursor_setting_sources),
+            ...(rules ? { workspaceRules: rules } : {}),
             access: "split",
             agentId: null,
             onAgent: (agentId) => {

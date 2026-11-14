@@ -1,4 +1,5 @@
 import type { AgentRuntime } from "../runs.js";
+import { composePrompt } from "./access.js";
 import { takeOpencodePart, type ModelInfo } from "./map.js";
 
 export type OpenCodeEvent = {
@@ -27,7 +28,12 @@ export function createOpenCodeRuntime(client: OpenCodeClient): AgentRuntime {
       const ocSession = input.agentId ?? (await client.ensureSession(input.sessionId, input.cwd));
       if (ocSession !== input.agentId) input.onAgent?.(ocSession);
       const seen = new Set<string>();
-      await client.prompt({ sessionId: ocSession, directory: input.cwd, model: input.model, text: input.prompt });
+      await client.prompt({
+        sessionId: ocSession,
+        directory: input.cwd,
+        model: input.model,
+        text: composePrompt("", input.workspaceRules, input.prompt),
+      });
       const onAbort = () => void client.abort(ocSession);
       signal?.addEventListener("abort", onAbort);
       try {

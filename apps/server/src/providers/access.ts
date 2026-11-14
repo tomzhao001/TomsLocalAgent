@@ -48,8 +48,13 @@ export const cursorAccess: Record<AccessProfile, CursorAccess> = {
   },
 };
 
-export function withRules(profile: AccessProfile, prompt: string): string {
-  return promptWithRules(cursorAccess[profile], prompt);
+export function composePrompt(builtinRules: string, workspaceRules: string | undefined, prompt: string): string {
+  const head = [builtinRules.trim(), workspaceRules?.trim() ?? ""].filter(Boolean).join("\n\n");
+  return head ? `${head}\n\n${prompt}` : prompt;
+}
+
+export function withRules(profile: AccessProfile, prompt: string, workspaceRules?: string): string {
+  return promptWithRules(cursorAccess[profile], prompt, workspaceRules);
 }
 
 export function accessForChat(mode: "ask" | "plan" | "agent" | undefined): CursorAccess {
@@ -60,8 +65,8 @@ export function accessForChat(mode: "ask" | "plan" | "agent" | undefined): Curso
   return cursorAccess.chat;
 }
 
-export function promptWithRules(access: CursorAccess, prompt: string): string {
-  return access.rules ? `${access.rules}\n\n${prompt}` : prompt;
+export function promptWithRules(access: CursorAccess, prompt: string, workspaceRules?: string): string {
+  return composePrompt(access.rules, workspaceRules, prompt);
 }
 
 export const opencodeReadonly = {

@@ -58,7 +58,7 @@ export async function buildApp(options?: AppOptions): Promise<FastifyInstance> {
       reviewModel: options.reviewModel,
       intervalMs: options.dispatchIntervalMs,
     });
-    const splits = new SplitRunner(db, { logDir, runtime: workflowRuntime, model, reviewModel: options.reviewModel });
+    const splits = new SplitRunner(db, { logDir, runtime: workflowRuntime, model });
     app.decorate("dispatcher", dispatcher);
     app.decorate("splits", splits);
     app.addHook("onClose", async () => {

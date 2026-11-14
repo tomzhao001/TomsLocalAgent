@@ -9,7 +9,7 @@ import { openDatabase } from "../src/db.js";
 import { WorkspaceLockManager } from "../src/locks.js";
 import type { AgentRuntime, RunContext } from "../src/runs.js";
 import { Dispatcher, stepModel, type RequirementRow } from "../src/workflows/_framework/dispatcher.js";
-import { appendRequirements } from "../src/workflows/_framework/split-task.js";
+import { appendRequirements, splitRunModel } from "../src/workflows/_framework/split-task.js";
 
 type Script = (input: RunContext) => Promise<void> | void;
 
@@ -18,19 +18,29 @@ const execFileAsync = promisify(execFile);
 describe("步骤模型", () => {
   const fallback = { model: "global-dev", reviewModel: "global-review" };
 
-  it("开发和 Review 用 workspace 上的字符串，其余步骤用全局模型", () => {
-    const workspace = { develop_model: "ws-dev", review_model: "ws-review" };
+  it("每个步骤用自己的 workspace 模型，留空则回退全局模型", () => {
+    const workspace = {
+      plan_model: "ws-plan",
+      develop_model: "ws-dev",
+      review_model: "ws-review",
+      qa_model: "ws-qa",
+      devops_model: "ws-ops",
+    };
+    expect(stepModel("plan", workspace, fallback)).toBe("ws-plan");
+    expect(stepModel("plan", workspace, { model: "auto" })).toBe("ws-plan");
+    expect(stepModel("plan", { develop_model: "ws-dev" }, { model: "auto" })).toBe("auto");
     expect(stepModel("develop", workspace, fallback)).toBe("ws-dev");
     expect(stepModel("review", workspace, fallback)).toBe("ws-review");
-    expect(stepModel("plan", workspace, fallback)).toBe("global-dev");
-    expect(stepModel("plan", workspace, { model: "auto" })).toBe("ws-dev");
-    expect(stepModel("plan", workspace, { model: "default" })).toBe("ws-dev");
-    expect(stepModel("plan", { develop_model: "" }, { model: "auto" })).toBe("auto");
-    expect(stepModel("qa", workspace, fallback)).toBe("global-dev");
-    expect(stepModel("devops", { develop_model: "", review_model: "" }, fallback)).toBe("global-dev");
+    expect(stepModel("qa", workspace, fallback)).toBe("ws-qa");
+    expect(stepModel("devops", workspace, fallback)).toBe("ws-ops");
+    expect(stepModel("qa", {}, fallback)).toBe("global-dev");
+    expect(stepModel("devops", {}, fallback)).toBe("global-dev");
     expect(stepModel("develop", { develop_model: "" }, fallback)).toBe("global-dev");
     expect(stepModel("review", { review_model: "" }, fallback)).toBe("global-review");
     expect(stepModel("review", { review_model: "" }, { model: "global-dev" })).toBe("global-dev");
+    expect(splitRunModel("ws-split", "global-dev")).toBe("ws-split");
+    expect(splitRunModel("  ", "global-dev")).toBe("global-dev");
+    expect(splitRunModel(null, "global-dev")).toBe("global-dev");
   });
 });
 const card = (title: string) => ({ title, goal: "目标", context: "背景", acceptanceCriteria: ["能用"] });

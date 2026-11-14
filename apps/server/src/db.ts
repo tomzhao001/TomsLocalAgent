@@ -121,6 +121,17 @@ export function openDatabase(path: string): DatabaseSync {
   ensureColumn(db, "workspaces", "develop_model", "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, "workspaces", "review_model", "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, "workspaces", "cursor_setting_sources", "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, "workspaces", "chat_rules", "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, "workspaces", "split_model", "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, "workspaces", "split_rules", "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, "workspaces", "plan_model", "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, "workspaces", "plan_rules", "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, "workspaces", "develop_rules", "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, "workspaces", "review_rules", "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, "workspaces", "qa_model", "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, "workspaces", "qa_rules", "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, "workspaces", "devops_model", "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, "workspaces", "devops_rules", "TEXT NOT NULL DEFAULT ''");
   return db;
 }
 

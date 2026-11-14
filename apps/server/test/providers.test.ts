@@ -267,6 +267,18 @@ describe("注入的 SDK", () => {
     expect(calls[2]?.send?.model).toEqual({ id: "m" });
   });
 
+  it("workspace rules 拼在角色纪律之后、用户原文之前", async () => {
+    const calls: { kind: "create" | "resume"; options: CursorAgentOptions; send?: CursorSendOptions; prompt?: string }[] = [];
+    const runtime = createCursorRuntime(recordingCursor(calls));
+    const base = { sessionId: "s", runId: "r", workspaceId: "w", model: "m", cwd: "/", agentId: null };
+    await runtime.startRun({ ...base, access: "develop", prompt: "改一下", workspaceRules: "用中文" }, () => {});
+    await runtime.startRun({ ...base, access: "review", prompt: "看看", workspaceRules: " 只看 diff " }, () => {});
+    await runtime.startRun({ ...base, access: "chat", chatMode: "ask", prompt: "看看", workspaceRules: "   " }, () => {});
+    expect(calls[0]?.prompt).toBe("用中文\n\n改一下");
+    expect(calls[1]?.prompt).toBe(`${cursorAccess.review.rules}\n\n只看 diff\n\n看看`);
+    expect(calls[2]?.prompt).toBe("看看");
+  });
+
   it("工作区配置层会交给 create 和 resume，空列表不传", async () => {
     const calls: { kind: "create" | "resume"; options: CursorAgentOptions }[] = [];
     const runtime = createCursorRuntime(recordingCursor(calls));
@@ -307,6 +319,27 @@ describe("注入的 SDK", () => {
     );
     expect(status).toBe("error");
     expect(events[0]).toMatchObject({ type: "error" });
+  });
+
+  it("OpenCode 聊天把 workspace rules 拼进提示词", async () => {
+    const prompts: string[] = [];
+    const runtime = createOpenCodeRuntime({
+      models: [],
+      prompt: async (input) => {
+        prompts.push(input.text);
+      },
+      abort: async () => {},
+      ensureSession: async () => "oc",
+      events: async function* () {
+        yield { type: "session.idle" };
+      },
+    });
+    const status = await runtime.startRun(
+      { sessionId: "s", runId: "r", workspaceId: "w", prompt: "hi", model: "m", cwd: "/", workspaceRules: "用中文" },
+      () => {},
+    );
+    expect(status).toBe("finished");
+    expect(prompts).toEqual(["用中文\n\nhi"]);
   });
 
   it("OpenCode 运行时对重复 part 只发出一条", async () => {

@@ -223,11 +223,15 @@ describe("工作流接口", () => {
     expect(log.status).toBe("draft");
   });
 
-  it("拆卡使用工作区的审核模型，并把变体字符串拆成模型 id 和参数", async () => {
-    const seen: { model: string; modelParams?: { id: string; value: string }[] }[] = [];
+  it("拆卡使用自己的模型，不读取审核模型", async () => {
+    const seen: { model: string; modelParams?: { id: string; value: string }[]; rules?: string }[] = [];
     const runtime: AgentRuntime = {
       async startRun(input, emit) {
-        seen.push({ model: input.model, ...(input.modelParams ? { modelParams: input.modelParams } : {}) });
+        seen.push({
+          model: input.model,
+          ...(input.modelParams ? { modelParams: input.modelParams } : {}),
+          ...(input.workspaceRules ? { rules: input.workspaceRules } : {}),
+        });
         await input.customTools!.submit_requirements!.execute({ sharedContext: "背景", cards: [card("好卡")] });
         emit({ type: "done", status: "finished" });
         return "finished";
@@ -235,12 +239,18 @@ describe("工作流接口", () => {
     };
     const stored = "grok-4.7[context=256k,reasoning_effort=xhigh,fast=false]";
     const ws = await start({ cursor: runtime }, { workflowModel: "dev-model", reviewModel: "env-review" });
-    const saved = await authed("PATCH", `/api/workspaces/${ws}`, { reviewModel: stored });
+    const ignored = await authed("PATCH", `/api/workspaces/${ws}`, { reviewModel: "ws-review", splitRules: "先列边界" });
+    expect(ignored.statusCode).toBe(200);
+    const empty = await authed("POST", `/api/workspaces/${ws}/splits`, { prompt: "先拆" });
+    const fallback = await waitSplit(empty.json().id, "draft");
+    expect(fallback.model).toBe("dev-model");
+    const saved = await authed("PATCH", `/api/workspaces/${ws}`, { splitModel: stored });
     expect(saved.statusCode).toBe(200);
-    const started = await authed("POST", `/api/workspaces/${ws}/splits`, { prompt: "拆一下" });
+    const started = await authed("POST", `/api/workspaces/${ws}/splits`, { prompt: "再拆" });
     const split = await waitSplit(started.json().id, "draft");
     expect(split.model).toBe(stored);
     expect(seen).toEqual([
+      { model: "dev-model", rules: "先列边界" },
       {
         model: "grok-4.7",
         modelParams: [
@@ -248,6 +258,7 @@ describe("工作流接口", () => {
           { id: "reasoning_effort", value: "xhigh" },
           { id: "fast", value: "false" },
         ],
+        rules: "先列边界",
       },
     ]);
   });
