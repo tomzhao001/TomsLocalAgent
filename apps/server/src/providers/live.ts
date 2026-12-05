@@ -92,7 +92,39 @@ function adapt(sdk: any, apiKey: string): CursorSdk {
     async resume(agentId, options) {
       return wrap(await sdk.Agent.resume(agentId, agentOptions(options)));
     },
+    async clearActiveRun(agentId, options) {
+      const settings = agentOptions(options);
+      try {
+        const info = await sdk.Agent.get(agentId, settings);
+        const runId = stringField(info, "activeRunId");
+        if (runId) {
+          await sdk.Agent.cancelRun(runId, settings);
+          return true;
+        }
+        if (info?.status && info.status !== "running") return true;
+      } catch {
+        // 本地 agent 的 get 可能不可用，改查运行列表。
+      }
+      try {
+        const listed = await sdk.Agent.listRuns(agentId, settings);
+        const runs = Array.isArray(listed?.items) ? listed.items : [];
+        const active = runs.filter((run: { id?: string; status?: string; cancel?: () => Promise<void> }) => run?.status === "running");
+        if (active.length === 0) return true;
+        for (const run of active) {
+          if (typeof run.cancel === "function") await run.cancel();
+          else if (run.id) await sdk.Agent.cancelRun(run.id, settings);
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    },
   };
+}
+
+function stringField(value: { activeRunId?: unknown } | undefined, key: "activeRunId"): string {
+  const field = value?.[key];
+  return typeof field === "string" ? field : "";
 }
 
 function wrap(agent: any) {

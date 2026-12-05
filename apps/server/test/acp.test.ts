@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import type { GatewayEvent } from "@gateway/shared";
-import { acpErrorText, acpInitializeParams, agentCandidates, createAcpRuntime, ensureKeepAuthPreload, permissionChoice, recallPrompt, resolveCursorNode, routeCursorRuntime, withAgentNodeOptions, type AcpIncoming, type AcpLink } from "../src/providers/acp.js";
+import { acpErrorText, acpInitializeParams, agentCandidates, createAcpRuntime, ensureKeepAuthPreload, permissionChoice, resolveCursorNode, routeCursorRuntime, withAgentNodeOptions, type AcpIncoming, type AcpLink } from "../src/providers/acp.js";
+import { recallPrompt, stoppedSessionNotice } from "../src/providers/recover.js";
 import { mergeTodos } from "../src/providers/plan-doc.js";
 import type { AgentRuntime } from "../src/runs.js";
 const session = {
@@ -363,6 +364,67 @@ describe("ACP 计划与权限", () => {
       expect(history).not.toHaveBeenCalled();
       expect(result.events.filter((event) => event.type === "notice")).toEqual([]);
       expect(promptText(link)).toBe("继续");
+    });
+
+    it("会话仍在运行时先取消，再对原会话重发", async () => {
+      let prompts = 0;
+      const link = scripted((method) => {
+        if (method === "session/load" || method === "session/new") return session;
+        if (method === "session/prompt") {
+          prompts += 1;
+          if (prompts === 1) throw new Error("会话仍在运行");
+          return { stopReason: "end_turn" };
+        }
+        return {};
+      });
+      const history = vi.fn(() => "用户：一");
+      const result = await collect(createAcpRuntime(async () => link), { ...base, history });
+      expect(result.status).toBe("finished");
+      expect(history).not.toHaveBeenCalled();
+      expect(link.calls.map((call) => call.method)).toEqual([
+        "session/load",
+        "session/set_mode",
+        "session/prompt",
+        "session/cancel",
+        "session/set_mode",
+        "session/prompt",
+      ]);
+      expect(link.calls.some((call) => call.method === "session/new")).toBe(false);
+      expect(result.events[0]).toEqual({ type: "notice", message: stoppedSessionNotice });
+    });
+
+    it("取消失败时新建会话并贴上历史", async () => {
+      let prompts = 0;
+      const link = scripted((method) => {
+        if (method === "session/load" || method === "session/new") return session;
+        if (method === "session/prompt") {
+          prompts += 1;
+          if (prompts === 1) throw new Error("会话仍在运行");
+          return { stopReason: "end_turn" };
+        }
+        return {};
+      });
+      link.notify = (method) => {
+        if (method === "session/cancel") throw new Error("取消失败");
+      };
+      const history = "用户：一\n\n助手：答一";
+      const result = await collect(createAcpRuntime(async () => link), { ...base, history: () => history });
+      expect(result.status).toBe("finished");
+      expect(link.calls.map((call) => call.method)).toEqual([
+        "session/load",
+        "session/set_mode",
+        "session/prompt",
+        "session/new",
+        "session/set_mode",
+        "session/prompt",
+      ]);
+      const prompted = link.calls.filter((call) => call.method === "session/prompt");
+      const last = prompted.at(-1)?.params as { prompt: { text: string }[] };
+      expect(last.prompt[0]?.text).toBe(recallPrompt(history, "继续"));
+      expect(result.events[0]).toEqual({
+        type: "notice",
+        message: "原会话加载失败（未结束的运行无法停止），已用最近的聊天记录开启新会话",
+      });
     });
   });
 

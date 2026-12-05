@@ -12,6 +12,7 @@ import {
   type CursorSendOptions,
 } from "../src/providers/cursor.js";
 import { cursorSdkAgentOptions } from "../src/providers/live.js";
+import { recallPrompt } from "../src/providers/recover.js";
 import { createOpenCodeRuntime } from "../src/providers/opencode.js";
 import { cachedModels, classifyCursorFailure, flattenOpenCodeModels, formatVariantId, mapCursorEvent, mapCursorModels, matchVariant, parseVariantId, resolveStoredModel, takeOpencodePart } from "../src/providers/map.js";
 import type { AgentRuntime } from "../src/runs.js";
@@ -304,6 +305,108 @@ describe("注入的 SDK", () => {
     expect(calls[0]?.send?.model).toEqual({ id: "m", params });
   });
 
+  it("旧会话有未结束运行时先停掉，再沿用原 agent", async () => {
+    const busy = new Error("Agent agent-old already has active run");
+    const seen = scriptedRecovery({ sendErrors: [busy] });
+    const events: { type: string; message?: string }[] = [];
+    const status = await createCursorRuntime(seen.sdk).startRun(
+      { sessionId: "s", runId: "r", workspaceId: "w", prompt: "继续", model: "m", cwd: "/", access: "develop", agentId: "agent-old" },
+      (event) => events.push(event),
+    );
+    expect(status).toBe("finished");
+    expect(seen.kinds).toEqual(["resume"]);
+    expect(seen.cleared).toEqual(["agent-old"]);
+    expect(seen.sent).toEqual(["agent-old", "agent-old"]);
+    expect(events).toContainEqual({ type: "notice", message: "原会话有未结束的运行，已停止后继续" });
+  });
+
+  it("停不掉未结束运行时新建 agent，并把历史贴进提示词", async () => {
+    const busy = new Error("Agent agent-old already has active run");
+    const seen = scriptedRecovery({ sendErrors: [busy], clear: async () => false });
+    const saved: string[] = [];
+    const events: { type: string; message?: string }[] = [];
+    const history = "步骤：plan\n\n助手：先写测试";
+    const status = await createCursorRuntime(seen.sdk).startRun(
+      {
+        sessionId: "s",
+        runId: "r",
+        workspaceId: "w",
+        prompt: "继续",
+        model: "m",
+        cwd: "/",
+        access: "develop",
+        agentId: "agent-old",
+        onAgent: (id) => saved.push(id),
+        history: () => history,
+      },
+      (event) => events.push(event),
+    );
+    expect(status).toBe("finished");
+    expect(seen.kinds).toEqual(["resume", "create"]);
+    expect(saved).toEqual(["agent-new"]);
+    expect(seen.prompts.at(-1)).toBe(recallPrompt(history, "继续"));
+    expect(events[0]).toEqual({ type: "notice", message: "原会话加载失败（未结束的运行无法停止），已用最近的聊天记录开启新会话" });
+  });
+
+  it("再次发送仍忙时同样新建并贴上历史", async () => {
+    const busy = new Error("Agent agent-old already has active run");
+    const seen = scriptedRecovery({ sendErrors: [busy, busy] });
+    const status = await createCursorRuntime(seen.sdk).startRun(
+      {
+        sessionId: "s",
+        runId: "r",
+        workspaceId: "w",
+        prompt: "继续",
+        model: "m",
+        cwd: "/",
+        access: "develop",
+        agentId: "agent-old",
+        history: () => "用户：一\n\n助手：答一",
+      },
+      () => {},
+    );
+    expect(status).toBe("finished");
+    expect(seen.kinds).toEqual(["resume", "create"]);
+    expect(seen.prompts.at(-1)).toContain("用户：一");
+    expect(seen.sent.at(-1)).toBe("agent-new");
+  });
+
+  it("旧 agent 不存在时直接新建并贴上历史", async () => {
+    const seen = scriptedRecovery({ resumeError: new Error("Agent agent-old not found") });
+    const status = await createCursorRuntime(seen.sdk).startRun(
+      {
+        sessionId: "s",
+        runId: "r",
+        workspaceId: "w",
+        prompt: "继续",
+        model: "m",
+        cwd: "/",
+        access: "develop",
+        agentId: "agent-old",
+        history: () => "用户：一\n\n助手：答一",
+      },
+      () => {},
+    );
+    expect(status).toBe("finished");
+    expect(seen.kinds).toEqual(["resume", "create"]);
+    expect(seen.cleared).toEqual([]);
+    expect(seen.prompts[0]).toContain("助手：答一");
+  });
+
+  it("新建之后仍然失败时保留原始错误", async () => {
+    const seen = scriptedRecovery({
+      resumeError: new Error("Agent agent-old not found"),
+      sendErrors: [new Error("模型不可用")],
+    });
+    const events: { type: string; message?: string }[] = [];
+    const status = await createCursorRuntime(seen.sdk).startRun(
+      { sessionId: "s", runId: "r", workspaceId: "w", prompt: "继续", model: "m", cwd: "/", access: "develop", agentId: "agent-old" },
+      (event) => events.push(event),
+    );
+    expect(status).toBe("error");
+    expect(events.at(-1)).toEqual({ type: "error", message: "模型不可用" });
+  });
+
   it("OpenCode 拒绝非聊天的运行", async () => {
     const runtime = createOpenCodeRuntime({
       models: [],
@@ -365,6 +468,58 @@ describe("注入的 SDK", () => {
   });
 });
 
+function scriptedRecovery(options: { resumeError?: Error; sendErrors?: Error[]; clear?: () => Promise<boolean> }): {
+  sdk: CursorSdk;
+  kinds: string[];
+  sent: string[];
+  prompts: string[];
+  cleared: string[];
+} {
+  const kinds: string[] = [];
+  const sent: string[] = [];
+  const prompts: string[] = [];
+  const cleared: string[] = [];
+  let sends = 0;
+  const agent = (agentId: string) => ({
+    agentId,
+    async send(prompt: string) {
+      sent.push(agentId);
+      prompts.push(prompt);
+      const error = options.sendErrors?.[sends++];
+      if (error) throw error;
+      return {
+        async *stream() {},
+        async wait() {
+          return { status: "finished" as const };
+        },
+        async cancel() {},
+      };
+    },
+  });
+  return {
+    kinds,
+    sent,
+    prompts,
+    cleared,
+    sdk: {
+      models: [],
+      async create() {
+        kinds.push("create");
+        return agent("agent-new");
+      },
+      async resume() {
+        kinds.push("resume");
+        if (options.resumeError) throw options.resumeError;
+        return agent("agent-old");
+      },
+      async clearActiveRun(agentId) {
+        cleared.push(agentId);
+        return options.clear ? options.clear() : true;
+      },
+    },
+  };
+}
+
 function scriptedCursor(models: { id: string; params?: { id: string; value: string }[] }[]): CursorSdk {
   return {
     models: [{ id: "composer-a", label: "A" }],
@@ -373,6 +528,9 @@ function scriptedCursor(models: { id: string; params?: { id: string; value: stri
     },
     async resume() {
       return agent();
+    },
+    async clearActiveRun() {
+      return true;
     },
   };
 
@@ -423,6 +581,9 @@ function recordingCursor(
       const entry = { kind: "resume" as const, options };
       calls.push(entry);
       return agent(entry);
+    },
+    async clearActiveRun() {
+      return true;
     },
   };
 }

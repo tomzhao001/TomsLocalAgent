@@ -3,6 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import type { RequirementCard, RequirementStatus, StepRunStatus } from "@gateway/shared";
 import { settingSourcesOf } from "../../cursor-sources.js";
 import { dbOpen } from "../../db.js";
+import { chatRecallChars, stepTranscript } from "../../chat-history.js";
 import { appendLog } from "../../logs.js";
 import type { WorkspaceLockManager } from "../../locks.js";
 import type { AccessProfile } from "../../providers/access.js";
@@ -357,6 +358,8 @@ export class Dispatcher {
             ...(rules ? { workspaceRules: rules } : {}),
             access: stepAccess[action.nodeId],
             agentId: keepAgent ? row.agent_id : null,
+            history: () =>
+              stepTranscript(this.db, this.options.logDir, row.id, { excludeRunId: stepRunId, maxChars: chatRecallChars }),
             onAgent: (agentId) => {
               if (!keepAgent || !dbOpen(this.db)) return;
               this.db.prepare("UPDATE requirements SET agent_id = ? WHERE id = ?").run(agentId, row.id);

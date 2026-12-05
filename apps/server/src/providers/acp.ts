@@ -8,6 +8,7 @@ import type { AgentRuntime, RunContext, RunTerminal } from "../runs.js";
 import { composePrompt } from "./access.js";
 import { toolDetail } from "./map.js";
 import { mergeTodos, planFromCreate, questionText, todosFromUpdate } from "./plan-doc.js";
+import { AgentUnrecoverable, continueAgent, freshSessionNotice, recallPrompt, stoppedSessionNotice } from "./recover.js";
 
 export type AcpIncoming = {
   id?: number | string;
@@ -57,10 +58,6 @@ export function permissionChoice(tool: ToolShape, options: PermissionOption[], a
     options.find((option) => sameKind(option.kind, want) || sameKind(option.optionId, want)) ??
     options.find((option) => sameKind(option.kind, fallback) || sameKind(option.optionId, fallback));
   return match?.optionId ?? null;
-}
-
-export function recallPrompt(history: string, prompt: string): string {
-  return `下面是这条聊天之前的对话记录，原会话已无法恢复，仅供参考：\n\n${history}\n\n---\n\n本次问题：\n${prompt}`;
 }
 
 export function createAcpRuntime(open: (model: string) => Promise<AcpLink>): AgentRuntime & { close(): void } {
@@ -399,85 +396,87 @@ async function runTurn(
 
   try {
     if (signal?.aborted) return "cancelled";
-    let opened: unknown = null;
-    let loadFailure = "";
-    if (input.agentId) {
-      try {
-        opened = await current.request("session/load", { sessionId: input.agentId, cwd, mcpServers: [] });
-      } catch (error) {
-        const message = error instanceof Error ? error.message : "";
-        if (message.includes("ACP 进程已退出")) throw error;
-        loadFailure = message || "未知错误";
-        opened = null;
-      }
-      if (!stringOf(asRecord(opened).sessionId)) {
-        loadFailure ||= "没有返回会话";
-        opened = null;
-      }
-      if (loadFailure) console.warn(`ACP 会话 ${input.agentId} 加载失败：${loadFailure}`);
-    }
-    const fresh = !opened;
-    if (!opened) opened = await current.request("session/new", { cwd, mcpServers: [] });
-    const session = asRecord(opened);
-    sessionId = stringOf(session.sessionId) ?? "";
-    if (!sessionId) {
-      emit({ type: "error", message: "ACP 没有返回会话" });
-      return "error";
-    }
-    if (sessionId !== input.agentId) input.onAgent?.(sessionId);
-
     let text = input.prompt;
-    const history = fresh ? (input.history?.() ?? "") : "";
-    if (history) {
-      emit({
-        type: "notice",
-        message: loadFailure ? `原会话加载失败（${loadFailure}），已用最近的聊天记录开启新会话` : "已用最近的聊天记录开启新会话",
-      });
-      text = recallPrompt(history, input.prompt);
-    }
-    text = composePrompt("", input.workspaceRules, text);
+    const outcome = await continueAgent({
+      hasAgent: Boolean(input.agentId),
+      async resume() {
+        let opened: unknown = null;
+        let loadFailure = "";
+        try {
+          opened = await current.request("session/load", { sessionId: input.agentId, cwd, mcpServers: [] });
+        } catch (error) {
+          const message = error instanceof Error ? error.message : "";
+          if (message.includes("ACP 进程已退出")) throw error;
+          loadFailure = message || "未知错误";
+          opened = null;
+        }
+        if (!stringOf(asRecord(opened).sessionId)) loadFailure ||= "没有返回会话";
+        if (loadFailure) {
+          console.warn(`ACP 会话 ${input.agentId} 加载失败：${loadFailure}`);
+          throw new AgentUnrecoverable(loadFailure);
+        }
+        return asRecord(opened);
+      },
+      async stop() {
+        try {
+          current.notify("session/cancel", { sessionId });
+          return true;
+        } catch {
+          return false;
+        }
+      },
+      async fresh() {
+        return asRecord(await current.request("session/new", { cwd, mcpServers: [] }));
+      },
+      onFresh(reason) {
+        const history = input.history?.() ?? "";
+        if (!history) return;
+        emit({ type: "notice", message: freshSessionNotice(reason) });
+        text = recallPrompt(history, input.prompt);
+      },
+      onStopped() {
+        emit({ type: "notice", message: stoppedSessionNotice });
+      },
+      async send(session) {
+        sessionId = stringOf(session.sessionId) ?? "";
+        if (!sessionId) throw new Error("ACP 没有返回会话");
+        if (sessionId !== input.agentId) input.onAgent?.(sessionId);
+        const body = composePrompt("", input.workspaceRules, text);
+        const modes = availableModes(session.modes);
+        if (!modes) throw new Error("ACP 没有声明模式切换");
+        if (!modes.includes(mode)) throw new Error(`ACP 没有 ${mode} 模式`);
+        await current.request("session/set_mode", { sessionId, modeId: mode });
 
-    const modes = availableModes(session.modes);
-    if (!modes) {
-      emit({ type: "error", message: "ACP 没有声明模式切换" });
-      return "error";
-    }
-    if (!modes.includes(mode)) {
-      emit({ type: "error", message: `ACP 没有 ${mode} 模式` });
-      return "error";
-    }
-    await current.request("session/set_mode", { sessionId, modeId: mode });
+        let options: unknown = session.configOptions;
+        let modelOption = modelConfig(options);
+        noteSwitch(Boolean(modelOption));
+        if (modelOption && input.model && modelOption.currentValue !== input.model) {
+          const updated = await current.request("session/set_config_option", { sessionId, configId: modelOption.id, value: input.model });
+          options = configOptionsFrom(updated) ?? options;
+          modelOption = modelConfig(options) ?? modelOption;
+        }
+        if (modelOption) {
+          for (const param of input.modelParams ?? []) {
+            const option = configById(options).get(param.id);
+            if (!option || option.id === modelOption.id || option.currentValue === param.value) continue;
+            const updated = await current.request("session/set_config_option", { sessionId, configId: option.id, value: param.value });
+            options = configOptionsFrom(updated) ?? options;
+            modelOption = modelConfig(options) ?? modelOption;
+          }
+        }
 
-    let options: unknown = session.configOptions;
-    let modelOption = modelConfig(options);
-    noteSwitch(Boolean(modelOption));
-    if (modelOption && input.model && modelOption.currentValue !== input.model) {
-      const updated = await current.request("session/set_config_option", { sessionId, configId: modelOption.id, value: input.model });
-      options = configOptionsFrom(updated) ?? options;
-      modelOption = modelConfig(options) ?? modelOption;
-    }
-    if (modelOption) {
-      for (const param of input.modelParams ?? []) {
-        const option = configById(options).get(param.id);
-        if (!option || option.id === modelOption.id || option.currentValue === param.value) continue;
-        const updated = await current.request("session/set_config_option", { sessionId, configId: option.id, value: param.value });
-        options = configOptionsFrom(updated) ?? options;
-        modelOption = modelConfig(options) ?? modelOption;
-      }
-    }
-
-    const result = await current.request("session/prompt", {
-      sessionId,
-      prompt: [{ type: "text", text }],
+        const result = await current.request("session/prompt", {
+          sessionId,
+          prompt: [{ type: "text", text: body }],
+        });
+        if (signal?.aborted) return "cancelled";
+        const stopReason = stringOf(asRecord(result).stopReason);
+        if (stopReason === "cancelled") return "cancelled";
+        if (stopReason === "refusal") throw new Error("agent 拒绝继续");
+        return "finished";
+      },
     });
-    if (signal?.aborted) return "cancelled";
-    const stopReason = stringOf(asRecord(result).stopReason);
-    if (stopReason === "cancelled") return "cancelled";
-    if (stopReason === "refusal") {
-      emit({ type: "error", message: "agent 拒绝继续" });
-      return "error";
-    }
-    return "finished";
+    return outcome.result;
   } catch (error) {
     if (signal?.aborted) return "cancelled";
     const message = error instanceof Error ? error.message : "run failed";
