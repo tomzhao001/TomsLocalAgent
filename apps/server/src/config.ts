@@ -21,6 +21,7 @@ export type GatewayConfig = {
   cookieSecure: boolean;
   workspaceRoots: string[];
   cursorApiKey?: string;
+  xaiApiKey?: string;
   opencode: { enabled: boolean; port: number; password?: string };
   fakeRuntime: boolean;
   dispatchIntervalMs: number;
@@ -71,6 +72,7 @@ export function loadConfig(
       .map((item) => item.trim())
       .filter(Boolean),
     cursorApiKey: merged.CURSOR_API_KEY || undefined,
+    xaiApiKey: merged.XAI_API_KEY || undefined,
     opencode: {
       enabled: merged.OPENCODE_ENABLE === "true",
       port: toPort(merged.OPENCODE_PORT, DEFAULT_OPENCODE_PORT),

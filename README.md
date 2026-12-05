@@ -36,7 +36,9 @@ pnpm --filter @gateway/web dev
 
 `.env` 里还有几个可选项：
 
-- `CURSOR_API_KEY`：设置后 Cursor 模式会连接真的 Cursor SDK
+- `CURSOR_API_KEY`：设置后工作流会连接 Grok Build SDK（包名仍是 `@cursor/sdk`）
+- `XAI_API_KEY`：聊天用的 xAI API key。留空则使用本机已经执行过的 `grok login`。不要和 `CURSOR_API_KEY` 填成同一个值
+- `GROK_BIN`：自定义 `grok` 的位置。留空则使用 PATH 上的 `grok`
 - `OPENCODE_ENABLE=true`：启动 OpenCode 服务，端口是 `OPENCODE_PORT`（默认 3702）
 - `AGENT_RUNTIME=fake`：不调用真模型，方便看聊天、锁和工作流
 - `WORKFLOW_MODEL`：工作流步骤留空时使用的 Cursor 模型，默认 `auto`。拆卡、Plan、开发、QA、DevOps 在工作区里单独设置了模型时，用工作区的那个
@@ -46,7 +48,7 @@ pnpm --filter @gateway/web dev
 ## 聊天和工作流
 
 - 顶部下拉框切换 Workspace，每个 Workspace 下有「聊天」和「工作流」两个子页。Workspace 在设置页添加。
-- **聊天只读**：Cursor 聊天用 plan 模式加只读工具白名单，OpenCode 在服务端禁止编辑和 shell。聊天前后会对比各仓库的 `git status`，有改动时在消息旁标红。
+- **聊天只读**：接上 Grok 时，Ask 和 Plan 会拒绝写入；没接上时退回 SDK 的只读工具。OpenCode 在服务端禁止编辑和 shell。聊天前后会对比各仓库的 `git status`，有改动时在消息旁标红。
 - **拆卡**：在聊天里点「转为工作流」，或在工作流页点「拆卡」。拆卡由一个单独的只读 agent 完成，结果写入数据库成为草稿，确认后追加到队尾。
 - **工作流**：每个 Workspace 有一条需求卡队列，严格串行执行。开发循环先用 plan 写出包含 TDD 的计划，再按计划开发，然后 Review 和 DevOps。手动新增可以改选 QA 工作流，那张卡只跑端到端测试。Plan 和开发复用同一个 Cursor agent；Review 每次单独开一个短对话，只看本次 diff 和验收标准。只有工作流能修改代码。
 - **调度**：后台每分钟轮询一次，推进到下一步。卡住时（打回超限、推送失败、agent 提问）在对应节点下方输入，下一次轮询时继续。
@@ -132,10 +134,10 @@ tailscale serve --bg 3701
 
 ## Cursor 和 OpenCode 的准备
 
-- **Cursor**：在 [Cursor Dashboard](https://cursor.com/dashboard) 的 Integrations 页面创建 User API Key，填入 `CURSOR_API_KEY`。
-  - 费用计入你自己的订阅
-  - 本机装不装 Cursor 程序都可以，SDK 只认这个 Key
-  - 如果 agent 要用某个需要 OAuth 登录的 MCP，先在 Cursor 程序里登录一次，SDK 会复用这份登录
+- **Cursor**：工作流用 SDK，聊天用本机的 `grok`。
+  - 在 Grok Dashboard 的 API Keys 页面创建 User API Key，填入 `CURSOR_API_KEY`。这把 key 给 SDK，费用计入你自己的订阅。本机装不装 Cursor 程序都可以
+  - 聊天需要本机已安装 `grok`。设置 `XAI_API_KEY`，或先执行一次 `grok login`。Dashboard 上勾选 “Sign in to the Cursor CLI and SDK” 的 key 不能当作 `XAI_API_KEY`
+  - 如果 agent 要用某个需要 OAuth 登录的 MCP，先在 Grok Build 里登录一次，SDK 会复用这份登录
 - **OpenCode**：安装包里已经带了 OpenCode 1.18.32，Gateway 会在后台用 `opencode serve` 启动它，本机另外装的 OpenCode 不影响 Gateway。你需要准备的是模型的 API Key：
   - 运行一次 `opencode-auth`，或者把 `DEEPSEEK_API_KEY`、`OPENAI_API_KEY` 这类变量写进 `gateway.env`
   - 然后设置 `OPENCODE_ENABLE=true`

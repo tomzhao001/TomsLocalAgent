@@ -28,9 +28,10 @@ describe("配置读取", () => {
   it("从 gateway.env 读取配置，进程环境变量优先", async () => {
     dir = await mkdtemp(join(tmpdir(), "gw-cfg-"));
     const file = join(dir, "gateway.env");
-    await writeFile(file, "ADMIN_PASSWORD=from-file\nPORT=4000\nCOOKIE_SECURE=false\nOPENCODE_ENABLE=true\n");
+    await writeFile(file, "ADMIN_PASSWORD=from-file\nPORT=4000\nCOOKIE_SECURE=false\nOPENCODE_ENABLE=true\nXAI_API_KEY=xai-key\n");
     const config = loadConfig({ GATEWAY_ENV_FILE: file, PORT: "4100" }, "darwin", dir);
     expect(config.adminPassword).toBe("from-file");
+    expect(config.xaiApiKey).toBe("xai-key");
     expect(config.port).toBe(4100);
     expect(config.cookieSecure).toBe(false);
     expect(config.opencode).toMatchObject({ enabled: true, port: 3702 });

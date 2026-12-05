@@ -1,13 +1,11 @@
 import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { existsSync, readdirSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
-import { homedir, tmpdir } from "node:os";
-import { join, resolve, sep } from "node:path";
+import { resolve } from "node:path";
 import type { GatewayEvent, PlanDocument } from "@gateway/shared";
 import type { AgentRuntime, RunContext, RunTerminal } from "../runs.js";
 import { composePrompt } from "./access.js";
 import { toolDetail } from "./map.js";
-import { mergeTodos, planFromCreate, questionText, todosFromUpdate } from "./plan-doc.js";
+import { mergeTodos, planFromCreate, planFromUpdate, questionText, todosFromUpdate } from "./plan-doc.js";
 import { AgentUnrecoverable, continueAgent, freshSessionNotice, recallPrompt, stoppedSessionNotice } from "./recover.js";
 
 export type AcpIncoming = {
@@ -23,7 +21,6 @@ export const acpInitializeParams = {
   clientCapabilities: {
     fs: { readTextFile: false, writeTextFile: false },
     terminal: false,
-    _meta: { parameterizedModelPicker: true },
   },
   clientInfo: { name: "toms-gateway", version: "0.0.1" },
 };
@@ -65,7 +62,6 @@ export function createAcpRuntime(open: (model: string) => Promise<AcpLink>): Age
   let opening: Promise<AcpLink> | null = null;
   let generation = 0;
   let openedFor = "";
-  let switches = false;
   let queue: Promise<unknown> = Promise.resolve();
 
   function drop() {
@@ -74,11 +70,10 @@ export function createAcpRuntime(open: (model: string) => Promise<AcpLink>): Age
     link = null;
     opening = null;
     openedFor = "";
-    switches = false;
   }
 
   async function connection(model: string): Promise<AcpLink> {
-    if (link && (switches || openedFor === model)) return link;
+    if (link && openedFor === model) return link;
     if (link) drop();
     openedFor = model;
     const ticket = generation;
@@ -103,9 +98,7 @@ export function createAcpRuntime(open: (model: string) => Promise<AcpLink>): Age
       drop();
     },
     async startRun(input, emit, signal) {
-      const run = queue.then(() => runTurn(connection, drop, (enabled) => {
-      switches = enabled;
-    }, input, emit, signal));
+      const run = queue.then(() => runTurn(connection, drop, input, emit, signal));
       queue = run.then(
         () => undefined,
         () => undefined,
@@ -118,42 +111,47 @@ export function createAcpRuntime(open: (model: string) => Promise<AcpLink>): Age
 
 const probeTimeoutMs = 15_000;
 
-export function agentCandidates(
-  platform: NodeJS.Platform = process.platform,
-  env: NodeJS.ProcessEnv = process.env,
-  home = homedir(),
-): string[] {
+export function agentCandidates(env: NodeJS.ProcessEnv = process.env): string[] {
   const found: string[] = [];
   const push = (value?: string) => {
     const trimmed = value?.trim();
     if (trimmed && !found.includes(trimmed)) found.push(trimmed);
   };
-  push(env.CURSOR_AGENT_BIN);
-  push("agent");
-  if (platform === "win32") {
-    push(join(env.LOCALAPPDATA || join(home, "AppData", "Local"), "cursor-agent", "agent.cmd"));
-  } else {
-    push(join(home, ".local", "bin", "agent"));
-  }
+  push(env.GROK_BIN);
+  push("grok");
   return found;
 }
 
+export function grokAcpArgs(model: string): string[] {
+  const args = ["--no-auto-update", "agent"];
+  if (model) args.push("--model", model);
+  args.push("stdio");
+  return args;
+}
+
+export function acpAuthMethod(methods: unknown, apiKey?: string): string {
+  const ids = new Set(methodIds(methods));
+  if (apiKey && ids.has("xai.api_key")) return "xai.api_key";
+  if (ids.has("cached_token")) return "cached_token";
+  throw new Error("请先运行 grok login，或设置 XAI_API_KEY。");
+}
+
 export async function openCursorAcp(options: {
-  apiKey: string;
+  apiKey?: string;
   bins?: string[];
-}): Promise<{ runtime: AgentRuntime; close: () => void } | null> {
+} = {}): Promise<{ runtime: AgentRuntime; close: () => void } | null> {
   const bins = options.bins ?? agentCandidates();
   const reasons: string[] = [];
   for (const bin of bins) {
     const probed = await probeAgent(bin);
     if (probed.ok) {
-      console.log(`Cursor ACP 已接上：${bin}`);
+      console.log(`Grok ACP 已接上：${bin}`);
       const runtime = createAcpRuntime((model) => spawnAcpLink(bin, options.apiKey, model));
       return { runtime, close: () => runtime.close() };
     }
     reasons.push(`${bin}：${probed.reason}`);
   }
-  console.error(`Cursor ACP 不可用，聊天回退 SDK。${reasons.join("；")}`);
+  console.error(`Grok ACP 不可用，聊天回退 SDK。${reasons.join("；")}`);
   return null;
 }
 
@@ -202,110 +200,19 @@ function spawnAgent(bin: string, args: string[], stdio: "ignore" | ["pipe", "pip
   });
 }
 
-// Cursor CLI 用 API key 登录后会写入 auth.json，接着又在“是否已登录”里把它删掉。
-// 令牌没了，ACP 进程会直接退出。拦住这次删除，后面的请求还能从文件里把令牌读回来。
-const keepAuthPreloadSource = `const fs = require("fs");
-const path = require("path");
-const unlink = fs.promises.unlink;
-fs.promises.unlink = function (target) {
-  const text = String(target);
-  if (text.endsWith(path.sep + "auth.json") || text.endsWith("/auth.json")) return Promise.resolve();
-  return unlink.apply(fs.promises, arguments);
-};
-`;
-
-export function ensureKeepAuthPreload(): string {
-  const file = join(tmpdir(), "toms-gateway-acp-keep-auth.cjs");
-  writeFileSync(file, keepAuthPreloadSource);
-  return file;
-}
-
-export function withAgentNodeOptions(env: NodeJS.ProcessEnv, preload: string): NodeJS.ProcessEnv {
-  const option = `--require ${quoteNodeOption(preload)}`;
-  const prior = env.NODE_OPTIONS?.trim();
-  return { ...env, NODE_OPTIONS: prior ? `${prior} ${option}` : option };
-}
-
-function quoteNodeOption(value: string): string {
-  const normalized = value.replaceAll("\\", "/");
-  if (!/[\s"]/.test(normalized)) return normalized;
-  return `"${normalized.replaceAll('"', '\\"')}"`;
-}
-
-const cursorVersionName = /^\d{4}\.\d{1,2}\.\d{1,2}-[a-f0-9]+$/;
-
-export function resolveCursorNode(
-  bin: string,
-  env: NodeJS.ProcessEnv = process.env,
-  home = homedir(),
-): { node: string; index: string } | null {
-  const root = cursorAgentRoot(bin, env, home);
-  if (!root) return null;
-  let names: string[];
-  try {
-    names = readdirSync(join(root, "versions"));
-  } catch {
-    return null;
-  }
-  let best: { name: string; rank: number } | null = null;
-  for (const name of names) {
-    if (!cursorVersionName.test(name)) continue;
-    const rank = versionRank(name);
-    if (!best || rank > best.rank) best = { name, rank };
-  }
-  if (!best) return null;
-  const dir = join(root, "versions", best.name);
-  const node = join(dir, process.platform === "win32" ? "node.exe" : "node");
-  const index = join(dir, "index.js");
-  if (!existsSync(node) || !existsSync(index)) return null;
-  return { node, index };
-}
-
-function cursorAgentRoot(bin: string, env: NodeJS.ProcessEnv, home: string): string | null {
-  const parts = bin.split(/[\\/]/);
-  let at = -1;
-  for (let i = 0; i < parts.length; i++) if (parts[i].toLowerCase() === "cursor-agent") at = i;
-  if (at >= 0) return parts.slice(0, at + 1).join(sep);
-  if (!env.LOCALAPPDATA && process.platform !== "win32") return null;
-  return join(env.LOCALAPPDATA || join(home, "AppData", "Local"), "cursor-agent");
-}
-
-function versionRank(name: string): number {
-  const [year, month, day] = name.split("-")[0].split(".");
-  return Number(year) * 10000 + Number(month) * 100 + Number(day);
-}
-
-function acpArgs(apiKey: string, model: string): string[] {
-  const args = ["--api-key", apiKey];
-  if (model) args.push("--model", model);
-  args.push("acp");
-  return args;
-}
-
-async function spawnAcpLink(bin: string, apiKey: string, model: string): Promise<AcpLink> {
-  const preload = ensureKeepAuthPreload();
-  const env = { ...process.env, CURSOR_API_KEY: apiKey };
-  const args = acpArgs(apiKey, model);
-  const direct = resolveCursorNode(bin);
-  const child = (
-    direct
-      ? spawn(direct.node, ["--require", preload, direct.index, ...args], {
-          windowsHide: true,
-          stdio: ["pipe", "pipe", "pipe"],
-          env,
-        })
-      : spawnAgent(bin, args, ["pipe", "pipe", "pipe"], withAgentNodeOptions(env, preload))
-  ) as ChildProcessWithoutNullStreams;
+async function spawnAcpLink(bin: string, apiKey: string | undefined, model: string): Promise<AcpLink> {
+  const env = { ...process.env };
+  if (apiKey) env.XAI_API_KEY = apiKey;
+  const child = spawnAgent(bin, grokAcpArgs(model), ["pipe", "pipe", "pipe"], env) as ChildProcessWithoutNullStreams;
   const link = new ProcessLink(child);
-  await link.request("initialize", acpInitializeParams);
-  await link.request("authenticate", { methodId: "cursor_login" });
+  const initialized = asRecord(await link.request("initialize", acpInitializeParams));
+  await link.request("authenticate", { methodId: acpAuthMethod(initialized.authMethods, apiKey), _meta: { headless: true } });
   return link;
 }
 
 async function runTurn(
   connection: (model: string) => Promise<AcpLink>,
   drop: () => void,
-  noteSwitch: (enabled: boolean) => void,
   input: RunContext,
   emit: (event: GatewayEvent) => void,
   signal?: AbortSignal,
@@ -443,27 +350,7 @@ async function runTurn(
         if (sessionId !== input.agentId) input.onAgent?.(sessionId);
         const body = composePrompt("", input.workspaceRules, text);
         const modes = availableModes(session.modes);
-        if (!modes) throw new Error("ACP 没有声明模式切换");
-        if (!modes.includes(mode)) throw new Error(`ACP 没有 ${mode} 模式`);
-        await current.request("session/set_mode", { sessionId, modeId: mode });
-
-        let options: unknown = session.configOptions;
-        let modelOption = modelConfig(options);
-        noteSwitch(Boolean(modelOption));
-        if (modelOption && input.model && modelOption.currentValue !== input.model) {
-          const updated = await current.request("session/set_config_option", { sessionId, configId: modelOption.id, value: input.model });
-          options = configOptionsFrom(updated) ?? options;
-          modelOption = modelConfig(options) ?? modelOption;
-        }
-        if (modelOption) {
-          for (const param of input.modelParams ?? []) {
-            const option = configById(options).get(param.id);
-            if (!option || option.id === modelOption.id || option.currentValue === param.value) continue;
-            const updated = await current.request("session/set_config_option", { sessionId, configId: option.id, value: param.value });
-            options = configOptionsFrom(updated) ?? options;
-            modelOption = modelConfig(options) ?? modelOption;
-          }
-        }
+        if (modes?.includes(mode)) await current.request("session/set_mode", { sessionId, modeId: mode });
 
         const result = await current.request("session/prompt", {
           sessionId,
@@ -499,6 +386,13 @@ async function runTurn(
     if (kind === "agent_thought_chunk") {
       const text = chunkText(raw.content);
       if (text) emit({ type: "thinking", text });
+      return;
+    }
+    if (kind === "plan") {
+      const created = planFromUpdate(raw);
+      if (!created) return;
+      plan = created;
+      emit({ type: "plan", plan: created });
       return;
     }
     if (kind === "tool_call" || kind === "tool_call_update") {
@@ -613,33 +507,12 @@ function availableModes(value: unknown): string[] | null {
   return ids.length ? ids : null;
 }
 
-function configOptionsFrom(value: unknown): unknown[] | undefined {
-  const options = asRecord(value).configOptions;
-  return Array.isArray(options) ? options : undefined;
-}
-
-function configById(value: unknown): Map<string, { id: string; currentValue?: string }> {
-  const found = new Map<string, { id: string; currentValue?: string }>();
-  if (!Array.isArray(value)) return found;
-  for (const item of value) {
-    const option = asRecord(item);
-    const id = stringOf(option.id);
-    if (!id) continue;
-    found.set(id, { id, currentValue: stringOf(option.currentValue) });
-  }
-  return found;
-}
-
-function modelConfig(value: unknown): { id: string; currentValue?: string } | null {
-  if (!Array.isArray(value)) return null;
-  for (const item of value) {
-    const option = asRecord(item);
-    const id = stringOf(option.id);
-    const category = stringOf(option.category);
-    if (!id || (category !== "model" && id !== "model")) continue;
-    return { id, currentValue: stringOf(option.currentValue) };
-  }
-  return null;
+function methodIds(methods: unknown): string[] {
+  if (!Array.isArray(methods)) return [];
+  return methods.flatMap((item) => {
+    const id = stringOf(asRecord(item).id);
+    return id ? [id] : [];
+  });
 }
 
 function locationPath(value: unknown): string | undefined {

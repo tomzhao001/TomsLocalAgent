@@ -17,6 +17,15 @@ export function planFromCreate(params: unknown): PlanDocument | null {
   };
 }
 
+export function planFromUpdate(params: unknown): PlanDocument | null {
+  const created = planFromCreate(params);
+  if (created) return created;
+  if (!params || typeof params !== "object") return null;
+  const todos = normalizeTodos((params as { entries?: unknown }).entries);
+  if (!todos.length) return null;
+  return { plan: todos.map((todo, index) => `${index + 1}. ${todo.content}`).join("\n"), todos };
+}
+
 export function todosFromUpdate(params: unknown): { todos: PlanTodo[]; merge: boolean } | null {
   if (!params || typeof params !== "object") return null;
   const raw = params as Record<string, unknown>;

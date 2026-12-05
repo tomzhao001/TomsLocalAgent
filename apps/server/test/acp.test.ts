@@ -1,10 +1,6 @@
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import type { GatewayEvent } from "@gateway/shared";
-import { acpErrorText, acpInitializeParams, agentCandidates, createAcpRuntime, ensureKeepAuthPreload, permissionChoice, resolveCursorNode, routeCursorRuntime, withAgentNodeOptions, type AcpIncoming, type AcpLink } from "../src/providers/acp.js";
+import { acpAuthMethod, acpErrorText, acpInitializeParams, agentCandidates, createAcpRuntime, grokAcpArgs, permissionChoice, routeCursorRuntime, type AcpIncoming, type AcpLink } from "../src/providers/acp.js";
 import { recallPrompt, stoppedSessionNotice } from "../src/providers/recover.js";
 import { mergeTodos } from "../src/providers/plan-doc.js";
 import type { AgentRuntime } from "../src/runs.js";
@@ -105,14 +101,8 @@ describe("ACP 计划与权限", () => {
     const first = await collect(runtime, { ...base, chatMode: "plan", agentId: null, onAgent: (id) => saved.push(id) });
     expect(first.status).toBe("finished");
     expect(saved).toEqual(["sess-1"]);
-    expect(link.calls.map((call) => call.method)).toEqual([
-      "session/new",
-      "session/set_mode",
-      "session/set_config_option",
-      "session/prompt",
-    ]);
+    expect(link.calls.map((call) => call.method)).toEqual(["session/new", "session/set_mode", "session/prompt"]);
     expect(link.calls[1]?.params).toMatchObject({ modeId: "plan" });
-    expect(link.calls[2]?.params).toMatchObject({ configId: "model", value: "composer" });
     expect(first.events.map((event) => event.type)).toEqual(["text", "tool-start", "tool-end", "plan", "todos", "text"]);
     expect(first.events[2]).toMatchObject({ type: "tool-end", name: "read", detail: "src/a.ts" });
     expect(first.events[3]).toMatchObject({ type: "plan", plan: { plan: "1. 改表单" } });
@@ -428,16 +418,14 @@ describe("ACP 计划与权限", () => {
     });
   });
 
-  it("按系统查找 agent 可执行文件", () => {
-    expect(agentCandidates("win32", { LOCALAPPDATA: "C:\\Users\\tom\\AppData\\Local" }, "C:\\Users\\tom")).toEqual([
-      "agent",
-      join("C:\\Users\\tom\\AppData\\Local", "cursor-agent", "agent.cmd"),
-    ]);
-    expect(agentCandidates("darwin", {}, "/Users/tom")).toEqual(["agent", join("/Users/tom", ".local", "bin", "agent")]);
-    expect(agentCandidates("darwin", { CURSOR_AGENT_BIN: "/opt/agent" }, "/Users/tom")[0]).toBe("/opt/agent");
+  it("查找 grok，并带上关闭自动更新的启动参数", () => {
+    expect(agentCandidates({})).toEqual(["grok"]);
+    expect(agentCandidates({ GROK_BIN: "/opt/grok" })).toEqual(["/opt/grok", "grok"]);
+    expect(grokAcpArgs("grok-build")).toEqual(["--no-auto-update", "agent", "--model", "grok-build", "stdio"]);
+    expect(grokAcpArgs("")).toEqual(["--no-auto-update", "agent", "stdio"]);
   });
 
-  it("没有模式声明时直接报错，不调用 set_mode", async () => {
+  it("没有模式声明时仍发送问题，不调用 set_mode", async () => {
     const link = scripted((method) => {
       if (method === "session/new") return { sessionId: "sess-2" };
       return {};
@@ -453,120 +441,57 @@ describe("ACP 计划与权限", () => {
       access: "chat",
       chatMode: "ask",
     });
-    expect(result.status).toBe("error");
-    expect(result.events[0]).toMatchObject({ type: "error", message: "ACP 没有声明模式切换" });
-    expect(link.calls.map((call) => call.method)).toEqual(["session/new"]);
+    expect(result.status).toBe("finished");
+    expect(link.calls.map((call) => call.method)).toEqual(["session/new", "session/prompt"]);
   });
 
-  it("初始化声明参数化模型选择，拒绝原因带上 data.message", () => {
-    expect(acpInitializeParams.clientCapabilities._meta.parameterizedModelPicker).toBe(true);
+  it("初始化关闭文件和终端能力，认证按 key 和声明的方法选择", () => {
+    expect(acpInitializeParams.clientCapabilities.fs).toEqual({ readTextFile: false, writeTextFile: false });
+    expect(acpInitializeParams.clientCapabilities.terminal).toBe(false);
+    expect(acpAuthMethod([{ id: "cached_token" }, { id: "xai.api_key" }], "xai-key")).toBe("xai.api_key");
+    expect(acpAuthMethod([{ id: "cached_token" }, { id: "xai.api_key" }])).toBe("cached_token");
+    expect(() => acpAuthMethod([])).toThrow(/grok login/);
     expect(acpErrorText({ message: "Invalid params", data: { message: "Invalid model value: grok-4.7" } })).toBe(
       "Invalid params：Invalid model value: grok-4.7",
     );
   });
 
-  it("模型参数用切换后的配置项，已经相同或没有的项跳过", async () => {
-    const configured = {
-      ...session,
-      modes: {
-        currentModeId: "agent",
-        availableModes: [
-          { id: "agent", name: "Agent" },
-          { id: "ask", name: "Ask" },
-        ],
-      },
-      configOptions: [
-        { id: "model", category: "model", currentValue: "auto" },
-        { id: "temperature", currentValue: "0" },
-      ],
-    };
-    const link = scripted((method, params) => {
-      if (method === "session/new") return configured;
-      if (method === "session/set_config_option" && (params as { configId?: string }).configId === "model") {
-        return {
-          configOptions: [
-            { id: "model", category: "model", currentValue: "composer" },
-            { id: "effort", currentValue: "low" },
-            { id: "fast", currentValue: "true" },
-          ],
-        };
+  it("plan 更新变成计划事件", async () => {
+    const link = scripted((method, _params, peer) => {
+      if (method === "session/new") return { sessionId: "sess-1" };
+      if (method === "session/prompt") {
+        peer.emit({
+          method: "session/update",
+          params: {
+            sessionId: "sess-1",
+            update: {
+              sessionUpdate: "plan",
+              entries: [
+                { content: "改表单", status: "pending" },
+                { content: "补测试", status: "completed" },
+              ],
+            },
+          },
+        });
+        return { stopReason: "end_turn" };
       }
       return {};
     });
-    const runtime = createAcpRuntime(async () => link);
-    const result = await collect(runtime, {
+    const result = await collect(createAcpRuntime(async () => link), {
       sessionId: "s",
       runId: "r",
       workspaceId: "w",
-      prompt: "看看",
-      model: "composer",
-      modelParams: [
-        { id: "temperature", value: "1" },
-        { id: "effort", value: "high" },
-        { id: "fast", value: "true" },
-        { id: "context", value: "1m" },
-      ],
+      prompt: "做计划",
+      model: "grok-build",
       cwd: "/",
       access: "chat",
-      chatMode: "agent",
+      chatMode: "plan",
     });
     expect(result.status).toBe("finished");
-    expect(link.calls.map((call) => call.method)).toEqual([
-      "session/new",
-      "session/set_mode",
-      "session/set_config_option",
-      "session/set_config_option",
-      "session/prompt",
-    ]);
-    expect(link.calls[2]?.params).toMatchObject({ configId: "model", value: "composer" });
-    expect(link.calls[3]?.params).toMatchObject({ configId: "effort", value: "high" });
-  });
-
-  it("找到较新的 Cursor 版本目录", () => {
-    const base = mkdtempSync(join(tmpdir(), "acp-root-"));
-    const root = join(base, "cursor-agent");
-    const older = join(root, "versions", "2026.1.2-aaaa");
-    const newer = join(root, "versions", "2026.01.28-bbbb");
-    const nodeName = process.platform === "win32" ? "node.exe" : "node";
-    for (const dir of [older, newer]) {
-      mkdirSync(dir, { recursive: true });
-      writeFileSync(join(dir, nodeName), "");
-      writeFileSync(join(dir, "index.js"), "");
-    }
-    expect(resolveCursorNode(join(root, "agent.cmd"), {}, root)).toEqual({
-      node: join(newer, nodeName),
-      index: join(newer, "index.js"),
+    expect(result.events[0]).toMatchObject({
+      type: "plan",
+      plan: { plan: "1. 改表单\n2. 补测试", todos: [{ content: "改表单", status: "pending" }, { content: "补测试", status: "completed" }] },
     });
-    rmSync(base, { recursive: true, force: true });
-  });
-
-  it("没有 Cursor 安装目录时不猜测可执行文件", () => {
-    expect(resolveCursorNode("agent", { LOCALAPPDATA: join(tmpdir(), "missing-cursor-agent") }, tmpdir())).toBeNull();
-  });
-
-  it("预加载会留下 auth.json", () => {
-    const dir = mkdtempSync(join(tmpdir(), "acp-auth-"));
-    const auth = join(dir, "auth.json");
-    writeFileSync(auth, "{}");
-    const script = join(dir, "run.cjs");
-    writeFileSync(script, `require("fs").promises.unlink(process.argv[2]).then(() => process.exit(0), () => process.exit(1));\n`);
-    const result = spawnSync(process.execPath, ["--require", ensureKeepAuthPreload(), script, auth], { encoding: "utf8" });
-    expect(result.status).toBe(0);
-    expect(existsSync(auth)).toBe(true);
-    rmSync(dir, { recursive: true, force: true });
-  });
-
-  it("带空格的预加载路径可以放进 NODE_OPTIONS", () => {
-    const dir = mkdtempSync(join(tmpdir(), "acp space "));
-    const file = join(dir, "keep.cjs");
-    writeFileSync(file, "process.env.ACP_KEEP_LOADED = '1';\n");
-    const env = withAgentNodeOptions(
-      { PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT, PATHEXT: process.env.PATHEXT },
-      file,
-    );
-    const result = spawnSync(process.execPath, ["-e", "process.exit(process.env.ACP_KEEP_LOADED === '1' ? 0 : 2)"], { env, encoding: "utf8" });
-    expect(result.status).toBe(0);
-    rmSync(dir, { recursive: true, force: true });
   });
 
   it("没有模型配置时仍发送问题，换模型才重新启动", async () => {
@@ -590,7 +515,7 @@ describe("ACP 计划与权限", () => {
     expect(opened).toEqual(["grok-4.7", "composer"]);
   });
 
-  it("声明了模型切换时换模型不重新启动", async () => {
+  it("换模型重新启动，不调用 set_config_option", async () => {
     const opened: string[] = [];
     const link = scripted((method) => (method === "session/new" ? session : {}));
     const runtime = createAcpRuntime(async (model) => {
@@ -600,11 +525,8 @@ describe("ACP 计划与权限", () => {
     const base = { sessionId: "s", runId: "r", workspaceId: "w", prompt: "看看", cwd: "/", access: "chat" as const, chatMode: "ask" as const };
     await collect(runtime, { ...base, model: "composer" });
     await collect(runtime, { ...base, model: "grok-4.7" });
-    expect(opened).toEqual(["composer"]);
-    expect(link.calls.filter((call) => call.method === "session/set_config_option").map((call) => call.params)).toEqual([
-      expect.objectContaining({ configId: "model", value: "composer" }),
-      expect.objectContaining({ configId: "model", value: "grok-4.7" }),
-    ]);
+    expect(opened).toEqual(["composer", "grok-4.7"]);
+    expect(link.calls.some((call) => call.method === "session/set_config_option")).toBe(false);
   });
 
   it("聊天走 ACP，工作流仍走 SDK", async () => {
