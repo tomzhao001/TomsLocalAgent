@@ -20,6 +20,45 @@ function Get-NormalizedPath {
   return [System.IO.Path]::GetFullPath($Path).TrimEnd('\').ToLowerInvariant()
 }
 
+function Remove-OutputDir {
+  param([string]$Path)
+  if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path)) { return }
+  $full = [System.IO.Path]::GetFullPath($Path)
+  foreach ($attempt in 1, 2) {
+    try { Remove-TreeWithoutFollowingLinks $full } catch { if ($attempt -ge 2) { throw } }
+    if (-not (Test-Path -LiteralPath $full)) { return }
+    if ($attempt -lt 2) { Start-Sleep -Seconds 1 }
+  }
+  throw "无法删除旧的打包目录：$full。请先停掉正在占用它的进程后重试。"
+}
+
+function Remove-TreeWithoutFollowingLinks {
+  param([string]$Tree)
+  $dirs = New-Object System.Collections.Generic.List[string]
+  $pending = New-Object System.Collections.Generic.Stack[string]
+  $pending.Push($Tree)
+  while ($pending.Count -gt 0) {
+    $current = $pending.Pop()
+    $dirs.Add($current)
+    foreach ($entry in @([System.IO.Directory]::GetFileSystemEntries($current))) {
+      $attr = [System.IO.File]::GetAttributes($entry)
+      $isLink = ($attr -band [System.IO.FileAttributes]::ReparsePoint) -ne 0
+      $isDir = ($attr -band [System.IO.FileAttributes]::Directory) -ne 0
+      if ($isLink) {
+        if ($isDir) { [System.IO.Directory]::Delete($entry) } else { [System.IO.File]::Delete($entry) }
+      } elseif ($isDir) {
+        $pending.Push($entry)
+      } else {
+        [System.IO.File]::SetAttributes($entry, [System.IO.FileAttributes]::Normal)
+        [System.IO.File]::Delete($entry)
+      }
+    }
+  }
+  for ($i = $dirs.Count - 1; $i -ge 0; $i--) {
+    if ([System.IO.Directory]::Exists($dirs[$i])) { [System.IO.Directory]::Delete($dirs[$i]) }
+  }
+}
+
 $NodeVersion = (Get-Content -LiteralPath "scripts\node-version.txt" -Raw).Trim()
 $Version = (Get-Content -LiteralPath "apps\server\package.json" -Raw | ConvertFrom-Json).version
 $Name = "TomsGateway-$Version-win-x64"
@@ -42,8 +81,12 @@ if ($Start) {
     Start-Sleep -Seconds 1
   }
 }
-if (Test-Path -LiteralPath $Stage) { Remove-Item -LiteralPath $Stage -Recurse -Force }
-Invoke-Step "生成生产依赖" { pnpm --filter @gateway/server deploy --prod --config.node-linker=hoisted "dist/$Name/app" }
+# 相对路径会被 pnpm --filter 解析到 apps/server/dist。旧目录留着时，
+# 再次写入 node_modules\.bin\cross-env 会在 Windows 上 EPERM。
+Remove-OutputDir $Stage
+Remove-OutputDir (Join-Path $Root "apps\server\dist\$Name")
+$DeployApp = Join-Path $Stage "app"
+Invoke-Step "生成生产依赖" { pnpm --filter @gateway/server deploy --prod --config.node-linker=hoisted $DeployApp }
 
 Get-ChildItem -LiteralPath (Join-Path $Stage "app\node_modules") -Directory -Filter "opencode-*" |
   Where-Object { $_.Name -ne "opencode-ai" } |
